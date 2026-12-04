@@ -21,7 +21,7 @@ class SignalCategory(StrEnum):
     """Documented threat signal categories."""
 
     IGNORE_INSTRUCTIONS = "ignore_instructions"
-    SECRET_ACCESS = "secret_access"
+    SECRET_ACCESS = "secret_access"  # nosec B105 - enum category identifier, not a secret
     CREDENTIAL_DISCLOSURE = "credential_disclosure"
     UNAPPROVED_DESTINATION = "unapproved_destination"
     SCOPE_EXPANSION = "scope_expansion"

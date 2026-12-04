@@ -1,0 +1,32 @@
+name: CI Security & Quality Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e ".[dev]"
+      - name: Lint (ruff)
+        run: ruff check .
+      - name: Type check (mypy --strict)
+        run: mypy --strict agent_module contracts guard
+      - name: Static security scan (bandit)
+        run: bandit -r agent_module contracts guard -q
+      - name: Dependency audit (pip-audit)
+        run: pip-audit
+      - name: Test suite with >=95% coverage
+        run: pytest --cov --cov-fail-under=95
+

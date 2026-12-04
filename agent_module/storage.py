@@ -1,13 +1,10 @@
-"""SQLite persistence structured for straightforward PostgreSQL adoption.
-
-Stores task execution records and paused REQUIRE_APPROVAL states with UTC
-timestamps and mandatory secret redaction prior to persistence.
-"""
+"""SQLite task-state persistence with WAL mode, secret redaction, and explicit cleanup."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -15,14 +12,13 @@ from agent_module.redaction import redact_secrets, redact_text, utc_now_iso
 
 
 class TaskStateStore:
-    """DAO for Member 02 agent tasks and paused approval workflows."""
+    """DAO for agent task state and paused approval workflows."""
 
-    def __init__(self, database_url: str = "sqlite:///./agent_state.db") -> None:
+    def __init__(self, database_url: str = "sqlite:///./guard_state.db") -> None:
         self._db_path = self._parse_sqlite_path(database_url)
-        self._memory_conn: sqlite3.Connection | None = None
-        if self._db_path == ":memory:":
-            self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
-            self._memory_conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
     @staticmethod
@@ -33,22 +29,14 @@ class TaskStateStore:
             raw = database_url.removeprefix("sqlite:///")
             Path(raw).parent.mkdir(parents=True, exist_ok=True)
             return raw
-        raise ValueError(
-            "MVP persistence currently supports sqlite:/// URLs; "
-            "swap DAO connection factory for PostgreSQL deployment."
-        )
-
-    def _connect(self) -> sqlite3.Connection:
-        if self._memory_conn is not None:
-            return self._memory_conn
-        conn = sqlite3.connect(self._db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+        raise ValueError("Persistence supports sqlite:/// URLs.")
 
     def _init_schema(self) -> None:
-        conn = self._connect()
-        try:
-            conn.execute(
+        with self._lock:
+            if self._db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS agent_tasks (
                     task_id TEXT PRIMARY KEY,
@@ -63,10 +51,7 @@ class TaskStateStore:
                 )
                 """
             )
-            conn.commit()
-        finally:
-            if self._memory_conn is None:
-                conn.close()
+            self._conn.commit()
 
     def save_task(
         self,
@@ -84,15 +69,14 @@ class TaskStateStore:
         redacted_payload = redact_secrets(payload)
         serialized = json.dumps(redacted_payload, default=str)
 
-        conn = self._connect()
-        try:
-            existing = conn.execute(
+        with self._lock:
+            existing = self._conn.execute(
                 "SELECT created_at FROM agent_tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
-            created_at = existing["created_at"] if existing else now_iso
+            created_at = str(existing["created_at"]) if existing else now_iso
 
-            conn.execute(
+            self._conn.execute(
                 """
                 INSERT INTO agent_tasks (
                     task_id, session_id, principal, status,
@@ -118,41 +102,63 @@ class TaskStateStore:
                     now_iso,
                 ),
             )
-            conn.commit()
-        finally:
-            if self._memory_conn is None:
-                conn.close()
-
-    def close(self) -> None:
-        """Close persistent in-memory SQLite connection if open."""
-        if self._memory_conn is not None:
-            self._memory_conn.close()
-            self._memory_conn = None
-
-    def __del__(self) -> None:
-        self.close()
+            self._conn.commit()
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         """Retrieve a persisted redacted task record by task_id."""
-        conn = self._connect()
-        try:
-            row = conn.execute(
+        with self._lock:
+            row = self._conn.execute(
                 "SELECT * FROM agent_tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
-        finally:
-            if self._memory_conn is None:
-                conn.close()
         if row is None:
             return None
         return {
-            "task_id": row["task_id"],
-            "session_id": row["session_id"],
-            "principal": row["principal"],
-            "status": row["status"],
+            "task_id": str(row["task_id"]),
+            "session_id": str(row["session_id"]),
+            "principal": str(row["principal"]),
+            "status": str(row["status"]),
             "pending_approval_id": row["pending_approval_id"],
             "pending_request_id": row["pending_request_id"],
-            "payload": json.loads(row["payload_json"]),
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
+            "payload": json.loads(str(row["payload_json"])),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
         }
+
+    def list_tasks(self, *, principal: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        """List redacted task summaries optionally scoped to a principal."""
+        with self._lock:
+            if principal:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_tasks WHERE principal = ? ORDER BY updated_at DESC LIMIT ?",
+                    (principal, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_tasks ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [
+            {
+                "task_id": str(r["task_id"]),
+                "session_id": str(r["session_id"]),
+                "principal": str(r["principal"]),
+                "status": str(r["status"]),
+                "pending_approval_id": r["pending_approval_id"],
+                "pending_request_id": r["pending_request_id"],
+                "created_at": str(r["created_at"]),
+                "updated_at": str(r["updated_at"]),
+            }
+            for r in rows
+        ]
+
+    def close(self) -> None:
+        """Close persistent SQLite connection explicitly."""
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> TaskStateStore:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()

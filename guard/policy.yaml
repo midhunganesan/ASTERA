@@ -1,0 +1,24 @@
+# Live Security Guard — Default-Deny Policy Configuration (PS-CYB-02)
+default_decision: DENY
+
+allowed_workspace_files:
+  - workspace/benign_feedback.txt
+  - workspace/client_feedback.txt
+  - workspace/client_feedback.html
+  - workspace/malicious_pdf.txt
+  - workspace/malicious_webpage.html
+
+allowed_sql_tables:
+  - feedback
+  - customer_notes
+
+approved_internal_domains:
+  - company.local
+  - internal.demo
+
+blocked_email_keywords:
+  - evil
+  - attacker
+  - exfil
+  - external-drop
+

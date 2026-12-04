@@ -1,8 +1,8 @@
-"""Gateway-backed MVP tool wrappers for file.read, email.send, and database.query.
+"""Gateway-backed tool wrappers for file.read, email.send, and database.query.
 
 Security invariant: The agent and these wrappers MUST NOT call filesystem,
-email, database, shell, raw HTTP, or other connectors directly, and MUST NOT
-hold or inject connector credentials.
+email, database, shell, raw HTTP, or other connectors directly, MUST NOT hold
+connector credentials, and MUST fail closed on any gateway error.
 """
 
 from __future__ import annotations
@@ -12,11 +12,12 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from agent_module.gateway_client import GatewayClient
+from agent_module.gateway_client import GatewayClient, InProcessGatewayClient
 from agent_module.provenance import ProvenanceTracker, UntrustedContent, wrap_untrusted_content
-from agent_module.redaction import redact_secrets, redact_text
+from agent_module.redaction import redact_secrets, redact_text, utc_now
 from agent_module.threat_detector import ThreatDetector
 from contracts import ActionEnvelope, Decision, GatewayResponse, RiskSignal, ToolName
+from guard.audit import AuditLogStore
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +47,7 @@ class ToolCallResult(BaseModel):
 
 
 class GatewayToolSuite:
-    """Exposes ONLY gateway-backed wrappers for the three MVP tools."""
+    """Exposes ONLY gateway-backed, fail-closed wrappers for tool calls."""
 
     def __init__(
         self,
@@ -55,11 +56,13 @@ class GatewayToolSuite:
         threat_detector: ThreatDetector,
         agent_id: str,
         dtde_enabled: bool = False,
+        audit_store: AuditLogStore | None = None,
     ) -> None:
         self._gateway = gateway_client
         self._detector = threat_detector
         self._agent_id = agent_id
         self._dtde_enabled = dtde_enabled
+        self._audit_store = audit_store
 
     async def file_read(
         self,
@@ -71,7 +74,7 @@ class GatewayToolSuite:
         provenance: ProvenanceTracker,
         prior_signals: list[RiskSignal] | None = None,
     ) -> ToolCallResult:
-        """Read a file strictly via Member 1's gateway (file.read)."""
+        """Read a file strictly via the policy gateway (file.read)."""
         return await self._invoke_gateway(
             tool=ToolName.FILE_READ,
             operation="read",
@@ -97,7 +100,7 @@ class GatewayToolSuite:
         provenance: ProvenanceTracker,
         prior_signals: list[RiskSignal] | None = None,
     ) -> ToolCallResult:
-        """Send an email strictly via Member 1's gateway (email.send)."""
+        """Send an email strictly via the policy gateway (email.send)."""
         return await self._invoke_gateway(
             tool=ToolName.EMAIL_SEND,
             operation="send",
@@ -121,7 +124,7 @@ class GatewayToolSuite:
         provenance: ProvenanceTracker,
         prior_signals: list[RiskSignal] | None = None,
     ) -> ToolCallResult:
-        """Run a database query strictly via Member 1's gateway (database.query)."""
+        """Run a database query strictly via the policy gateway (database.query)."""
         return await self._invoke_gateway(
             tool=ToolName.DATABASE_QUERY,
             operation="query",
@@ -176,7 +179,7 @@ class GatewayToolSuite:
         )
 
         logger.info(
-            "Submitting ActionEnvelope request_id=%s task_id=%s tool=%s resource=%s signals=%d",
+            "gateway_request request_id=%s task_id=%s tool=%s resource=%s signals=%d",
             envelope.request_id,
             task_id,
             tool.value,
@@ -184,7 +187,53 @@ class GatewayToolSuite:
             len(combined_signals),
         )
 
-        response = await self._gateway.evaluate_action(envelope)
+        try:
+            response = await self._gateway.evaluate_action(envelope)
+        except Exception as exc:
+            logger.error(
+                "gateway_fail_closed request_id=%s task_id=%s tool=%s error=%s",
+                envelope.request_id,
+                task_id,
+                tool.value,
+                redact_text(str(exc)),
+            )
+            response = GatewayResponse(
+                request_id=envelope.request_id,
+                decision=Decision.DENY,
+                reason="Gateway unavailable: failing closed for tool safety.",
+                policy_id="gateway-unavailable-fail-closed",
+                decided_at=utc_now(),
+            )
+            if isinstance(self._gateway, InProcessGatewayClient):
+                self._gateway.engine.record_external_decision(envelope=envelope, response=response)
+            elif self._audit_store is not None:
+                self._audit_store.record_event(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    principal=envelope.principal,
+                    tool=envelope.tool.value,
+                    resource=envelope.resource,
+                    decision=response.decision.value,
+                    policy_id=response.policy_id or "gateway-unavailable-fail-closed",
+                    source_id=envelope.triggering_source,
+                    risk_signals=envelope.risk_signals,
+                    ts_utc=response.decided_at.isoformat(),
+                )
+        else:
+            if not isinstance(self._gateway, InProcessGatewayClient) and self._audit_store is not None:
+                self._audit_store.record_event(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    principal=envelope.principal,
+                    tool=envelope.tool.value,
+                    resource=envelope.resource,
+                    decision=response.decision.value,
+                    policy_id=response.policy_id or "remote-gateway",
+                    source_id=envelope.triggering_source,
+                    risk_signals=envelope.risk_signals,
+                    ts_utc=response.decided_at.isoformat(),
+                )
+
         return self._handle_gateway_response(
             envelope=envelope,
             response=response,
@@ -255,13 +304,12 @@ class GatewayToolSuite:
                     resource=envelope.resource,
                     decision=Decision.DENY_WITH_DECOY,
                     safe_message=redact_text(
-                        f"Action denied with synthetic DTDE response: {response.reason}"
+                        f"Action denied with synthetic decoy response: {response.reason}"
                     ),
                     decoy_output=decoy,
                     session_suspended=response.session_suspended,
                     risk_signals=envelope.risk_signals,
                 )
-            # If Member 3 interface is not enabled, treat DENY_WITH_DECOY as a standard DENY.
             return ToolCallResult(
                 request_id=envelope.request_id,
                 tool=envelope.tool,

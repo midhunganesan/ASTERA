@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "live-security-guard-member-02"
-version = "0.1.0"
-description = "Member 02 module for Live Security Guard: Agent workflow, gateway-backed tool wrappers, provenance isolation, and deterministic threat detection."
+name = "live-security-guard"
+version = "1.0.0"
+description = "Live Security Guard: Real-time AI Action Security Proxy, Prompt-Injection Shield, Hash-Chained Audit Trail & Accessible Operator Dashboard."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,14 +13,54 @@ dependencies = [
     "uvicorn[standard]>=0.32.0",
     "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
+    "python-dotenv>=1.0.0",
     "httpx>=0.27.0",
+    "pyyaml>=6.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "pytest-asyncio>=0.24.0",
+    "hypothesis>=6.100.0",
+    "beautifulsoup4>=4.12.0",
+    "mypy>=1.11.0",
+    "bandit>=1.7.9",
+    "ruff>=0.8.0",
+    "pip-audit>=2.7.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--cov=agent_module --cov=contracts --cov=guard --cov-report=term-missing --cov-fail-under=95"
+
+[tool.coverage.run]
+omit = [
+    "agent_module/__init__.py",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 105
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "SIM"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106", "S108"]
+"agent_module/demo.py" = ["S106"]
+"agent_module/api.py" = ["B008"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_configs = true
+warn_unreachable = true
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv"]
+skips = ["B104"]
