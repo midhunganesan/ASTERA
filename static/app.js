@@ -282,12 +282,14 @@
 
   function closeAlertDialog() {
     const backdrop = $("modal-backdrop");
-    backdrop.classList.add("hidden");
-    backdrop.setAttribute("aria-hidden", "true");
     $("main-content").removeAttribute("inert");
     if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === "function") {
       lastFocusedBeforeModal.focus();
+    } else if ($("main-content")) {
+      $("main-content").focus();
     }
+    backdrop.classList.add("hidden");
+    backdrop.setAttribute("aria-hidden", "true");
   }
 
   function trapDialogFocus(event) {
@@ -917,23 +919,30 @@
   }
 
   function applyTheme(theme) {
-    document.documentElement.setAttribute("data-theme", theme);
+    const resolved = theme === "light" ? "light" : "noir";
+    document.documentElement.setAttribute("data-theme", resolved);
     const btn = $("theme-toggle-btn");
     if (btn) {
-      btn.textContent = theme === "light" ? "Dark Theme" : "Light Theme";
-      btn.setAttribute("aria-pressed", theme === "dark" ? "true" : "false");
+      btn.textContent = resolved === "light" ? "Signal Noir" : "Daylight Mode";
+      btn.setAttribute("aria-pressed", resolved === "light" ? "true" : "false");
     }
     try {
-      window.localStorage.setItem(THEME_KEY, theme);
+      window.localStorage.setItem(THEME_KEY, resolved);
     } catch {
       // Ignore
     }
   }
 
+  function syncActiveNavLink(targetId) {
+    document.querySelectorAll(".rail-link").forEach((link) => {
+      link.classList.toggle("is-active", link.getAttribute("data-nav-target") === targetId);
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     try {
       const savedTheme = window.localStorage.getItem(THEME_KEY);
-      if (savedTheme === "light" || savedTheme === "dark") {
+      if (savedTheme === "light" || savedTheme === "noir" || savedTheme === "dark") {
         applyTheme(savedTheme);
       }
       const saved = window.sessionStorage.getItem(STORAGE_KEY);
@@ -945,8 +954,15 @@
     }
 
     $("theme-toggle-btn").addEventListener("click", () => {
-      const curr = document.documentElement.getAttribute("data-theme") || "light";
-      applyTheme(curr === "light" ? "dark" : "light");
+      const curr = document.documentElement.getAttribute("data-theme") || "noir";
+      applyTheme(curr === "light" ? "noir" : "light");
+    });
+
+    document.querySelectorAll(".rail-link").forEach((link) => {
+      link.addEventListener("click", () => {
+        const target = link.getAttribute("data-nav-target");
+        if (target) syncActiveNavLink(target);
+      });
     });
 
     document.querySelectorAll("[data-preset]").forEach((btn) => {
