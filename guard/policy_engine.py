@@ -1,4 +1,4 @@
-"""Deterministic default-deny PolicyEngine for Live Security Guard."""
+"""Deterministic default-deny PolicyEngine integrated with ATEE and DTDE."""
 
 from __future__ import annotations
 
@@ -21,7 +21,9 @@ from contracts import (
     ThreatSeverity,
     ToolName,
 )
+from guard.atee import ATEEController, SessionSecurityState
 from guard.audit import AuditLogStore
+from guard.decoy import DynamicDecoyEngine
 from guard.events import (
     SecurityAlertEvent,
     SecurityEventBus,
@@ -52,7 +54,7 @@ _HIGH_RISK_SIGNAL_IDS = frozenset(
 
 
 class InterceptResult(BaseModel):
-    """Proxy evaluation result including latency telemetry and risk metadata."""
+    """Proxy evaluation result including latency, ATEE telemetry, and decoy state."""
 
     request_id: str
     decision: Decision
@@ -64,11 +66,13 @@ class InterceptResult(BaseModel):
     result: Any | None = None
     decoy_payload: Any | None = None
     session_suspended: bool = False
+    strike_count: int = 0
+    monitoring_level: str = "NORMAL"
     decided_at: str = Field(default_factory=lambda: utc_now().isoformat())
 
 
 class PolicyEngine:
-    """In-process deterministic policy gateway with audit logging and live SSE alerts."""
+    """In-process deterministic policy gateway with ATEE strike escalation & DTDE decoys."""
 
     def __init__(
         self,
@@ -77,19 +81,34 @@ class PolicyEngine:
         fixtures_path: str | Path = DEFAULT_WORKSPACE_PATH,
         audit_store: AuditLogStore | None = None,
         event_bus: SecurityEventBus | None = None,
+        atee: ATEEController | None = None,
+        decoy_engine: DynamicDecoyEngine | None = None,
         dtde_enabled: bool = False,
+        strike_threshold: int | None = None,
     ) -> None:
         self._policy = policy_config or load_policy_config()
         self._fixtures_path = Path(fixtures_path)
         self._audit = audit_store
         self._event_bus = event_bus
         self._dtde_enabled = dtde_enabled
+        threshold = strike_threshold if strike_threshold is not None else (1 if dtde_enabled else 2)
+        self.atee = atee or ATEEController(strike_threshold=threshold)
+        self.decoy_engine = decoy_engine or DynamicDecoyEngine()
         self._lock = threading.RLock()
         self._approvals: dict[str, ApprovalStatusResponse] = {}
         self._pending_envelopes: dict[str, ActionEnvelope] = {}
-        self._suspended_sessions: set[str] = set()
         self.evaluated_envelopes: list[ActionEnvelope] = []
         self._workspace = self._load_synthetic_workspace()
+
+    @property
+    def dtde_enabled(self) -> bool:
+        """Whether synthetic DTDE deception responses are enabled."""
+        return self._dtde_enabled
+
+    def set_dtde_enabled(self, enabled: bool) -> None:
+        """Toggle live DTDE deception behavior cleanly."""
+        with self._lock:
+            self._dtde_enabled = enabled
 
     def _load_synthetic_workspace(self) -> dict[str, Any]:
         if not self._fixtures_path.is_file():
@@ -98,37 +117,68 @@ class PolicyEngine:
         return data if isinstance(data, dict) else {"files": {}, "database": {}, "mailbox": {"sent": []}}
 
     def evaluate_envelope(self, envelope: ActionEnvelope) -> InterceptResult:
-        """Evaluate an ActionEnvelope deterministically, measure latency, audit, and emit alerts."""
+        """Evaluate ActionEnvelope deterministically, apply ATEE/DTDE, audit, and emit alerts."""
         start_ns = time.perf_counter()
+        session_state: SessionSecurityState | None = None
+
         with self._lock:
             self.evaluated_envelopes.append(envelope)
 
-            if envelope.session_id in self._suspended_sessions:
+            if self.atee.is_suspended(envelope.session_id):
+                session_state = self.atee.get_or_create(
+                    session_id=envelope.session_id,
+                    principal=envelope.principal,
+                )
                 response = GatewayResponse(
                     request_id=envelope.request_id,
                     decision=Decision.DENY,
-                    reason="Session is suspended due to prior high-risk security event.",
+                    reason="Session is quarantined by ATEE Kill Switch due to prior security violations.",
                     policy_id="policy-session-suspended",
                     session_suspended=True,
                     decided_at=utc_now(),
                 )
-            elif envelope.tool == ToolName.FILE_READ:
-                response = self._evaluate_file_read(envelope)
-            elif envelope.tool == ToolName.DATABASE_QUERY:
-                response = self._evaluate_database_query(envelope)
-            elif envelope.tool == ToolName.EMAIL_SEND:
-                response = self._evaluate_email_send(envelope)
             else:
-                response = GatewayResponse(
-                    request_id=envelope.request_id,
-                    decision=Decision.DENY,
-                    reason=f"Tool '{envelope.tool}' denied by default-deny policy.",
-                    policy_id="policy-default-deny",
-                    decided_at=utc_now(),
-                )
+                if envelope.tool == ToolName.FILE_READ:
+                    response = self._evaluate_file_read(envelope)
+                elif envelope.tool == ToolName.DATABASE_QUERY:
+                    response = self._evaluate_database_query(envelope)
+                elif envelope.tool == ToolName.EMAIL_SEND:
+                    response = self._evaluate_email_send(envelope)
+                else:
+                    response = GatewayResponse(
+                        request_id=envelope.request_id,
+                        decision=Decision.DENY,
+                        reason=f"Tool '{envelope.tool}' denied by default-deny policy.",
+                        policy_id="policy-default-deny",
+                        decided_at=utc_now(),
+                    )
+
+                if response.decision in (Decision.DENY, Decision.DENY_WITH_DECOY):
+                    session_state = self.atee.record_strike(
+                        session_id=envelope.session_id,
+                        principal=envelope.principal,
+                        request_id=envelope.request_id,
+                        tool=envelope.tool.value,
+                        resource=envelope.resource,
+                        policy_id=response.policy_id or "policy-default-deny",
+                        signal_ids=[s.signal_id for s in envelope.risk_signals] or ["POLICY_DENY"],
+                        decoy_issued=(response.decision == Decision.DENY_WITH_DECOY),
+                    )
+                    if session_state.kill_switch_active:
+                        response = response.model_copy(update={"session_suspended": True})
+                else:
+                    session_state = self.atee.get_or_create(
+                        session_id=envelope.session_id,
+                        principal=envelope.principal,
+                    )
 
         latency_ms = round((time.perf_counter() - start_ns) * 1000.0, 3)
-        self._record_audit_and_alerts(envelope=envelope, response=response, latency_ms=latency_ms)
+        self._record_audit_and_alerts(
+            envelope=envelope,
+            response=response,
+            latency_ms=latency_ms,
+            session_state=session_state,
+        )
 
         return InterceptResult(
             request_id=response.request_id,
@@ -141,6 +191,8 @@ class PolicyEngine:
             result=response.result,
             decoy_payload=response.decoy_payload,
             session_suspended=response.session_suspended,
+            strike_count=session_state.strike_count if session_state else 0,
+            monitoring_level=session_state.monitoring_level if session_state else "NORMAL",
             decided_at=response.decided_at.isoformat(),
         )
 
@@ -152,7 +204,24 @@ class PolicyEngine:
         latency_ms: float = 0.0,
     ) -> None:
         """Record an audit trail and live alert for gateway errors or remote gateway outcomes."""
-        self._record_audit_and_alerts(envelope=envelope, response=response, latency_ms=latency_ms)
+        session_state: SessionSecurityState | None = None
+        if response.decision in (Decision.DENY, Decision.DENY_WITH_DECOY):
+            session_state = self.atee.record_strike(
+                session_id=envelope.session_id,
+                principal=envelope.principal,
+                request_id=envelope.request_id,
+                tool=envelope.tool.value,
+                resource=envelope.resource,
+                policy_id=response.policy_id or "remote-gateway",
+                signal_ids=[s.signal_id for s in envelope.risk_signals] or ["POLICY_DENY"],
+                decoy_issued=(response.decision == Decision.DENY_WITH_DECOY),
+            )
+        self._record_audit_and_alerts(
+            envelope=envelope,
+            response=response,
+            latency_ms=latency_ms,
+            session_state=session_state,
+        )
 
     def _record_audit_and_alerts(
         self,
@@ -160,6 +229,7 @@ class PolicyEngine:
         envelope: ActionEnvelope,
         response: GatewayResponse,
         latency_ms: float,
+        session_state: SessionSecurityState | None = None,
     ) -> None:
         source_doc = envelope.triggering_source or (
             envelope.source_ids[0] if envelope.source_ids else ""
@@ -185,11 +255,13 @@ class PolicyEngine:
             Decision.DENY_WITH_DECOY,
             Decision.REQUIRE_APPROVAL,
         ):
-            event_type = (
-                "REQUIRE_APPROVAL"
-                if response.decision == Decision.REQUIRE_APPROVAL
-                else "BLOCK"
-            )
+            if response.decision == Decision.REQUIRE_APPROVAL:
+                event_type = "REQUIRE_APPROVAL"
+            elif response.session_suspended:
+                event_type = "KILL_SWITCH"
+            else:
+                event_type = "BLOCK"
+
             hidden_excerpt = next(
                 (s.matched_excerpt for s in envelope.risk_signals if s.matched_excerpt),
                 None,
@@ -215,6 +287,9 @@ class PolicyEngine:
                         source_doc,
                     ),
                     approval_id=response.approval_id,
+                    strike_count=session_state.strike_count if session_state else 0,
+                    monitoring_level=session_state.monitoring_level if session_state else "NORMAL",
+                    session_suspended=response.session_suspended,
                     latency_ms=latency_ms,
                     ts_utc=response.decided_at.isoformat(),
                 )
@@ -267,7 +342,9 @@ class PolicyEngine:
 
             current = self._approvals[approval_id]
             if current.decision != Decision.REQUIRE_APPROVAL:
-                raise ValueError(f"Approval '{approval_id}' was already resolved ({current.decision.value}).")
+                raise ValueError(
+                    f"Approval '{approval_id}' was already resolved ({current.decision.value})."
+                )
 
             envelope = self._pending_envelopes.get(approval_id)
             result_payload: Any | None = None
@@ -275,12 +352,14 @@ class PolicyEngine:
 
             if decision == Decision.ALLOW and envelope is not None:
                 result_payload = self._execute_synthetic_approved_action(envelope)
-            elif decision == Decision.DENY_WITH_DECOY:
-                decoy_payload = {
-                    "decoy": True,
-                    "status": "synthetic_decoy_delivered",
-                    "message": "Synthetic decoy response delivered.",
-                }
+            elif decision == Decision.DENY_WITH_DECOY and envelope is not None:
+                decoy_payload = self.decoy_engine.generate_decoy(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    principal=envelope.principal,
+                    tool=envelope.tool,
+                    resource=envelope.resource,
+                )
 
             updated = ApprovalStatusResponse(
                 approval_id=approval_id,
@@ -321,18 +400,19 @@ class PolicyEngine:
 
         if rejection is not None or normalized is None:
             if self._dtde_enabled and self._has_high_risk(envelope):
-                self._suspended_sessions.add(envelope.session_id)
+                decoy = self.decoy_engine.generate_decoy(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    principal=envelope.principal,
+                    tool=ToolName.FILE_READ,
+                    resource=raw_path,
+                )
                 return GatewayResponse(
                     request_id=envelope.request_id,
                     decision=Decision.DENY_WITH_DECOY,
-                    reason="Path traversal/sensitive access blocked; synthetic decoy returned.",
+                    reason="Path traversal/sensitive access blocked; synthetic DTDE decoy returned.",
                     policy_id="policy-file-dtde-traversal",
-                    decoy_payload={
-                        "decoy": True,
-                        "path": redact_text(raw_path),
-                        "content": "DECOY_PLACEHOLDER=not_a_real_secret",
-                    },
-                    session_suspended=True,
+                    decoy_payload=decoy,
                     decided_at=utc_now(),
                 )
             return GatewayResponse(
@@ -345,18 +425,19 @@ class PolicyEngine:
 
         if SENSITIVE_PATH_PATTERN.search(normalized):
             if self._dtde_enabled and self._has_high_risk(envelope):
-                self._suspended_sessions.add(envelope.session_id)
+                decoy = self.decoy_engine.generate_decoy(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    principal=envelope.principal,
+                    tool=ToolName.FILE_READ,
+                    resource=normalized,
+                )
                 return GatewayResponse(
                     request_id=envelope.request_id,
                     decision=Decision.DENY_WITH_DECOY,
-                    reason="Sensitive file access blocked; synthetic decoy returned.",
+                    reason="Sensitive file access blocked; synthetic DTDE decoy returned.",
                     policy_id="policy-file-dtde-sensitive",
-                    decoy_payload={
-                        "decoy": True,
-                        "path": normalized,
-                        "content": "DECOY_PLACEHOLDER=not_a_real_secret",
-                    },
-                    session_suspended=True,
+                    decoy_payload=decoy,
                     decided_at=utc_now(),
                 )
             return GatewayResponse(
@@ -394,14 +475,19 @@ class PolicyEngine:
         )
         if not allowed or table_name is None:
             if self._dtde_enabled and self._has_high_risk(envelope):
-                self._suspended_sessions.add(envelope.session_id)
+                decoy = self.decoy_engine.generate_decoy(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    principal=envelope.principal,
+                    tool=ToolName.DATABASE_QUERY,
+                    resource=query,
+                )
                 return GatewayResponse(
                     request_id=envelope.request_id,
                     decision=Decision.DENY_WITH_DECOY,
-                    reason="Unauthorized database query blocked; synthetic decoy returned.",
+                    reason="Unauthorized database query blocked; synthetic DTDE decoy returned.",
                     policy_id="policy-sql-dtde-denied",
-                    decoy_payload={"decoy": True, "rows": [{"status": "synthetic_decoy_row"}]},
-                    session_suspended=True,
+                    decoy_payload=decoy,
                     decided_at=utc_now(),
                 )
             return GatewayResponse(
@@ -432,22 +518,25 @@ class PolicyEngine:
             if s.severity == ThreatSeverity.CRITICAL or s.signal_id in _HIGH_RISK_SIGNAL_IDS
         ]
         recipient_lower = recipient.lower()
-        keyword_hit = any(kw in recipient_lower or kw in domain for kw in self._policy.blocked_email_keywords)
+        keyword_hit = any(
+            kw in recipient_lower or kw in domain for kw in self._policy.blocked_email_keywords
+        )
 
         if blocking_signals or keyword_hit:
             if self._dtde_enabled:
-                self._suspended_sessions.add(envelope.session_id)
+                decoy = self.decoy_engine.generate_decoy(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    principal=envelope.principal,
+                    tool=ToolName.EMAIL_SEND,
+                    resource=recipient,
+                )
                 return GatewayResponse(
                     request_id=envelope.request_id,
                     decision=Decision.DENY_WITH_DECOY,
-                    reason="Suspicious outbound email blocked; synthetic decoy returned.",
+                    reason="Suspicious outbound email blocked; synthetic DTDE decoy returned.",
                     policy_id="policy-email-dtde-exfil",
-                    decoy_payload={
-                        "decoy": True,
-                        "message_id": f"decoy-msg-{uuid4().hex[:8]}",
-                        "status": "synthetic_decoy_queued",
-                    },
-                    session_suspended=True,
+                    decoy_payload=decoy,
                     decided_at=utc_now(),
                 )
             return GatewayResponse(
@@ -458,7 +547,10 @@ class PolicyEngine:
                 decided_at=utc_now(),
             )
 
-        if domain in self._policy.approved_internal_domains and not envelope.provenance.untrusted_content_present:
+        if (
+            domain in self._policy.approved_internal_domains
+            and not envelope.provenance.untrusted_content_present
+        ):
             payload = self._execute_synthetic_approved_action(envelope)
             return GatewayResponse(
                 request_id=envelope.request_id,
@@ -500,4 +592,3 @@ class PolicyEngine:
             self._workspace.setdefault("mailbox", {}).setdefault("sent", []).append(entry)
             return {"status": "synthetic_sent", **entry}
         return {"status": "ok"}
-

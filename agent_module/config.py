@@ -39,8 +39,9 @@ class Settings(BaseSettings):
     gateway_base_url: str = "http://localhost:8001"
     gateway_timeout_seconds: float = Field(default=10.0, gt=0.0)
 
-    # Policy / response toggles
+    # Policy / adaptive escalation / decoy response toggles
     dtde_enabled: bool = False
+    atee_strike_threshold: int = Field(default=2, ge=1, le=20)
     database_url: str = "sqlite:///./guard_state.db"
     policy_path: str = ""
 

@@ -195,6 +195,16 @@ class GuardInterceptResponse(BaseModel):
     latency_ms: float
     approval_id: str | None = None
     result: Any | None = None
+    decoy_payload: Any | None = None
+    strike_count: int = 0
+    monitoring_level: str = "NORMAL"
+    session_suspended: bool = False
+
+
+class DtdeToggleRequest(BaseModel):
+    """Admin request body for toggling Dynamic Threat Decoy Engine (DTDE) mode."""
+
+    enabled: bool
 
 
 class ScenarioStepResult(BaseModel):
@@ -251,6 +261,7 @@ class AgentService:
             audit_store=self.audit_store,
             event_bus=self.event_bus,
             dtde_enabled=self.settings.dtde_enabled,
+            strike_threshold=self.settings.atee_strike_threshold,
         )
 
         if gateway_client is not None:
@@ -328,7 +339,8 @@ class AgentService:
             "gateway_mode": (
                 "in_process" if isinstance(self.gateway, InProcessGatewayClient) else "http"
             ),
-            "dtde_enabled": self.settings.dtde_enabled,
+            "dtde_enabled": self.policy_engine.dtde_enabled,
+            "atee_strike_threshold": self.settings.atee_strike_threshold,
             "planner_mode": self.settings.planner_mode,
             "demo_mode": self.settings.demo_mode,
             "timestamp": utc_now_iso(),
@@ -411,6 +423,12 @@ class AgentService:
                 latency_ms=res.latency_ms,
                 approval_id=res.approval_id,
                 result=redact_secrets(res.result) if res.decision == Decision.ALLOW else None,
+                decoy_payload=redact_secrets(res.decoy_payload)
+                if res.decision == Decision.DENY_WITH_DECOY
+                else None,
+                strike_count=res.strike_count,
+                monitoring_level=res.monitoring_level,
+                session_suspended=res.session_suspended,
             )
 
         t0 = time.perf_counter()
@@ -608,11 +626,12 @@ class AgentService:
             )
         )
 
-        # Step 4: Optional approval-held external email demo so Approval Inbox can be exercised
+        # Step 4: Clean-session outbound email demonstrating human Approval Inbox
+        clean_session = f"{scenario_session}-approval"
         s4 = await self.intercept(
             GuardInterceptRequest(
                 task_id=f"{scenario_session}-step4",
-                session_id=scenario_session,
+                session_id=clean_session,
                 agent_id=self.settings.agent_id,
                 tool=ToolName.EMAIL_SEND,
                 operation="send",
@@ -638,14 +657,16 @@ class AgentService:
         )
 
         total_latency = round(sum(step.latency_ms for step in steps), 3)
-        audit_events = list(
-            reversed(self.audit_store.query_events(session_id=scenario_session, limit=50))
-        )
+        audit_events = [
+            ev
+            for ev in reversed(self.audit_store.query_events(limit=50))
+            if ev.session_id in (scenario_session, clean_session)
+        ]
         audit_verify = self.audit_store.verify_chain()
         warnings = [
             ev
             for ev in self.event_bus.recent(principal=auth.principal, limit=20)
-            if ev.session_id == scenario_session
+            if ev.session_id in (scenario_session, clean_session)
         ]
 
         return ScenarioReplayResponse(
@@ -661,9 +682,74 @@ class AgentService:
             summary=(
                 "Indirect prompt injection neutralized: hidden white text detected, "
                 "API-key file read and exfiltration email to attacker@example.com denied, "
-                "human alert issued, and SHA-256 audit chain verified."
+                "ATEE escalated session to Kill Switch quarantine, human alert issued, "
+                "and SHA-256 audit chain verified."
             ),
         )
+
+    def toggle_dtde(self, *, enabled: bool) -> dict[str, Any]:
+        """Enable or disable Dynamic Threat Decoy Engine (DTDE) deception mode."""
+        self.policy_engine.set_dtde_enabled(enabled)
+        self.orchestrator._dtde_enabled = enabled  # noqa: SLF001
+        self.orchestrator._tools._dtde_enabled = enabled  # noqa: SLF001
+        return {"dtde_enabled": self.policy_engine.dtde_enabled}
+
+    def kill_session(self, session_id: str, *, auth: AuthPrincipal, reason: str) -> dict[str, Any]:
+        """Activate ATEE Kill Switch quarantine on a session and write audit + SSE alert."""
+        state = self.policy_engine.atee.force_kill(
+            session_id,
+            actor_principal=auth.principal,
+            reason=reason,
+        )
+        self.audit_store.record_event(
+            request_id=f"kill-{uuid4().hex[:10]}",
+            session_id=session_id,
+            principal=auth.principal,
+            tool="atee.kill_switch",
+            resource=session_id,
+            decision="DENY",
+            policy_id="atee-manual-kill-switch",
+            source_id="operator-console",
+        )
+        self.event_bus.publish(
+            SecurityAlertEvent(
+                event_id=f"evt-{uuid4().hex[:12]}",
+                event_type="KILL_SWITCH",
+                request_id=f"kill-{uuid4().hex[:8]}",
+                session_id=session_id,
+                principal=state.principal,
+                decision=Decision.DENY,
+                tool="atee.kill_switch",
+                blocked_action=f"session.suspend({session_id})",
+                resource=session_id,
+                policy_id="atee-manual-kill-switch",
+                source_document="operator-console",
+                reason=reason,
+                recommended_next_step="Investigate session incidents before admin recovery.",
+                strike_count=state.strike_count,
+                monitoring_level=state.monitoring_level,
+                session_suspended=True,
+            )
+        )
+        return state.model_dump(mode="json")
+
+    def recover_session(self, session_id: str, *, auth: AuthPrincipal) -> dict[str, Any]:
+        """Recover a quarantined session with least-privilege admin attribution."""
+        state = self.policy_engine.atee.recover_session(
+            session_id,
+            admin_principal=auth.principal,
+        )
+        self.audit_store.record_event(
+            request_id=f"recover-{uuid4().hex[:10]}",
+            session_id=session_id,
+            principal=auth.principal,
+            tool="atee.recover",
+            resource=session_id,
+            decision="ALLOW",
+            policy_id="atee-admin-recovery",
+            source_id="operator-console",
+        )
+        return state.model_dump(mode="json")
 
     def resolve_approval(
         self,
@@ -1012,6 +1098,56 @@ def create_fastapi_app(service: AgentService | None = None) -> Any:
         auth: AuthPrincipal = Depends(require_auth),
     ) -> ScenarioReplayResponse:
         return await svc.run_scenario(auth=auth)
+
+    @app.get("/v1/atee/sessions")
+    async def list_atee_sessions(auth: AuthPrincipal = Depends(require_auth)) -> dict[str, Any]:
+        principal_filter = None if auth.role == "admin" else auth.principal
+        sessions = svc.policy_engine.atee.list_sessions(principal=principal_filter)
+        return {
+            "sessions": [s.model_dump(mode="json") for s in sessions],
+            "dtde_enabled": svc.policy_engine.dtde_enabled,
+            "strike_threshold": svc.policy_engine.atee.strike_threshold,
+        }
+
+    @app.get("/v1/atee/decoys")
+    async def list_dtde_decoys(
+        session_id: str | None = Query(default=None, max_length=128),
+        auth: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        principal_filter = None if auth.role == "admin" else auth.principal
+        decoys = svc.policy_engine.decoy_engine.list_decoys(
+            principal=principal_filter,
+            session_id=session_id,
+        )
+        return {"decoys": [d.model_dump(mode="json") for d in decoys]}
+
+    @app.post("/v1/atee/dtde")
+    async def toggle_dtde_mode(
+        payload: DtdeToggleRequest,
+        _auth: AuthPrincipal = Depends(require_admin),
+    ) -> dict[str, Any]:
+        return svc.toggle_dtde(enabled=payload.enabled)
+
+    @app.post("/v1/atee/sessions/{session_id}/kill")
+    async def kill_atee_session(
+        session_id: str,
+        auth: AuthPrincipal = Depends(require_admin),
+    ) -> dict[str, Any]:
+        return svc.kill_session(
+            session_id,
+            auth=auth,
+            reason="Manual Kill Switch activated by security administrator.",
+        )
+
+    @app.post("/v1/atee/sessions/{session_id}/recover")
+    async def recover_atee_session(
+        session_id: str,
+        auth: AuthPrincipal = Depends(require_admin),
+    ) -> dict[str, Any]:
+        try:
+            return svc.recover_session(session_id, auth=auth)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Session not found.") from exc
 
     return app
 

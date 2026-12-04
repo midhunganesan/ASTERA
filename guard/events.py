@@ -19,7 +19,7 @@ class SecurityAlertEvent(BaseModel):
     """Structured alert broadcast over GET /v1/events for human reviewers/users."""
 
     event_id: str
-    event_type: str  # "BLOCK" | "REQUIRE_APPROVAL" | "SYSTEM"
+    event_type: str  # "BLOCK" | "REQUIRE_APPROVAL" | "KILL_SWITCH" | "SYSTEM"
     request_id: str
     session_id: str
     principal: str
@@ -33,6 +33,9 @@ class SecurityAlertEvent(BaseModel):
     reason: str
     recommended_next_step: str
     approval_id: str | None = None
+    strike_count: int = 0
+    monitoring_level: str = "NORMAL"
+    session_suspended: bool = False
     latency_ms: float = 0.0
     ts_utc: str = Field(default_factory=utc_now_iso)
 

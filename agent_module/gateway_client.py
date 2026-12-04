@@ -99,6 +99,7 @@ class InProcessGatewayClient(GatewayClient):
             audit_store=audit_store,
             event_bus=event_bus,
             dtde_enabled=dtde_enabled,
+            strike_threshold=1 if dtde_enabled else 1000,
         )
 
     @property
