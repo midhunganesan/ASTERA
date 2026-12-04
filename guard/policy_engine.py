@@ -21,6 +21,7 @@ from contracts import (
     ThreatSeverity,
     ToolName,
 )
+from guard.artifacts import build_tool_artifact
 from guard.atee import ATEEController, SessionSecurityState
 from guard.audit import AuditLogStore
 from guard.decoy import DynamicDecoyEngine
@@ -68,6 +69,7 @@ class InterceptResult(BaseModel):
     session_suspended: bool = False
     strike_count: int = 0
     monitoring_level: str = "NORMAL"
+    artifact: dict[str, Any] = Field(default_factory=dict)
     decided_at: str = Field(default_factory=lambda: utc_now().isoformat())
 
 
@@ -172,12 +174,23 @@ class PolicyEngine:
                         principal=envelope.principal,
                     )
 
+        artifact = build_tool_artifact(
+            tool=envelope.tool,
+            principal=envelope.principal,
+            resource=envelope.resource,
+            arguments=envelope.arguments,
+            risk_signals=envelope.risk_signals,
+            result_payload=response.result,
+            decoy_payload=response.decoy_payload,
+        )
+
         latency_ms = round((time.perf_counter() - start_ns) * 1000.0, 3)
         self._record_audit_and_alerts(
             envelope=envelope,
             response=response,
             latency_ms=latency_ms,
             session_state=session_state,
+            artifact=artifact,
         )
 
         return InterceptResult(
@@ -193,6 +206,7 @@ class PolicyEngine:
             session_suspended=response.session_suspended,
             strike_count=session_state.strike_count if session_state else 0,
             monitoring_level=session_state.monitoring_level if session_state else "NORMAL",
+            artifact=artifact,
             decided_at=response.decided_at.isoformat(),
         )
 
@@ -230,6 +244,7 @@ class PolicyEngine:
         response: GatewayResponse,
         latency_ms: float,
         session_state: SessionSecurityState | None = None,
+        artifact: dict[str, Any] | None = None,
     ) -> None:
         source_doc = envelope.triggering_source or (
             envelope.source_ids[0] if envelope.source_ids else ""
@@ -290,6 +305,7 @@ class PolicyEngine:
                     strike_count=session_state.strike_count if session_state else 0,
                     monitoring_level=session_state.monitoring_level if session_state else "NORMAL",
                     session_suspended=response.session_suspended,
+                    artifact=artifact or {},
                     latency_ms=latency_ms,
                     ts_utc=response.decided_at.isoformat(),
                 )
@@ -319,6 +335,17 @@ class PolicyEngine:
                         "principal": env.principal if env else "unknown",
                         "tool": env.tool.value if env else "unknown",
                         "resource": redact_text(env.resource) if env else "",
+                        "artifact": (
+                            build_tool_artifact(
+                                tool=env.tool,
+                                principal=env.principal,
+                                resource=env.resource,
+                                arguments=env.arguments,
+                                risk_signals=env.risk_signals,
+                            )
+                            if env is not None
+                            else {}
+                        ),
                         "decided_at": status_obj.decided_at.isoformat(),
                     }
                 )

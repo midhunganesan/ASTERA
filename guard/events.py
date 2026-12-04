@@ -36,6 +36,7 @@ class SecurityAlertEvent(BaseModel):
     strike_count: int = 0
     monitoring_level: str = "NORMAL"
     session_suspended: bool = False
+    artifact: dict[str, Any] = Field(default_factory=dict)
     latency_ms: float = 0.0
     ts_utc: str = Field(default_factory=utc_now_iso)
 

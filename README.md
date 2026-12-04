@@ -45,9 +45,9 @@ flowchart LR
 | Real-time millisecond tool proxy for any AI assistant | [`guard/policy_engine.py`](guard/policy_engine.py) (`time.perf_counter()`) | `POST /v1/guard/intercept` | [`tests/test_guard_and_audit.py`](tests/test_guard_and_audit.py) (`test_proxy_intercept_latency_audit_chain_tamper_and_export`) |
 | Block injected `file.read` & `email.send(attacker@example.com)` from hidden white-text client feedback | [`fixtures/client_feedback_hidden.html`](fixtures/client_feedback_hidden.html), [`guard/policy_rules.py`](guard/policy_rules.py) | `POST /v1/scenario/run` | [`tests/test_guard_and_audit.py`](tests/test_guard_and_audit.py) (`test_scenario_replay_and_sse_warnings_stream`) |
 | Adaptive strike escalation, DTDE decoys & session kill-switch recovery | [`guard/atee.py`](guard/atee.py), [`guard/decoy.py`](guard/decoy.py) | `GET /v1/atee/sessions`, `GET /v1/atee/decoys`, `POST /v1/atee/dtde`, `POST /v1/atee/sessions/{id}/kill`, `POST /v1/atee/sessions/{id}/recover` | [`tests/test_guard_and_audit.py`](tests/test_guard_and_audit.py) (`test_atee_two_strike_escalation_dtde_decoys_kill_switch_and_admin_recovery`) |
-| Live human warning with source doc, hidden excerpt, blocked action & next step | [`guard/events.py`](guard/events.py), [`static/index.html`](static/index.html) (`role="alertdialog"`) | `GET /v1/events`, `GET /v1/events/recent` | [`tests/test_guard_and_audit.py`](tests/test_guard_and_audit.py), [`tests/test_accessibility.py`](tests/test_accessibility.py) |
+| Live human warning & visual inspection with real email envelopes, file/SQL highlighters, and Document X-Ray | [`guard/artifacts.py`](guard/artifacts.py), [`guard/events.py`](guard/events.py), [`static/index.html`](static/index.html) (`role="alertdialog"`) | `GET /v1/events`, `GET /v1/events/recent`, `POST /v1/guard/intercept` | [`tests/test_guard_and_audit.py`](tests/test_guard_and_audit.py), [`tests/test_accessibility.py`](tests/test_accessibility.py) |
 | Append-only SHA-256 hash-chained audit trail & verification | [`guard/audit.py`](guard/audit.py) (`audit_events`) | `GET /v1/audit`, `GET /v1/audit/verify`, `GET /v1/audit/export` | [`tests/test_guard_and_audit.py`](tests/test_guard_and_audit.py) |
-| WCAG 2.2 AA accessible single-page SOC dashboard (dark/light themes) | [`static/index.html`](static/index.html), [`static/styles.css`](static/styles.css), [`static/app.js`](static/app.js) | `GET /`, `GET /static/*` | [`tests/test_accessibility.py`](tests/test_accessibility.py) & Lighthouse audit (`100/100`) |
+| Rounded WCAG 2.2 AA editorial Light Studio & Dark Theme SOC console (Mail Approval Inbox, ATEE 3-stage track, Flagged Activity cards) | [`static/index.html`](static/index.html), [`static/styles.css`](static/styles.css), [`static/app.js`](static/app.js) | `GET /`, `GET /static/*` | [`tests/test_accessibility.py`](tests/test_accessibility.py) & Lighthouse audit (`100/100`) |
 | Security hardening (Auth/IDOR, delimiter isolation, ReDoS cap, redaction, fail-closed) | [`guard/auth.py`](guard/auth.py), [`agent_module/provenance.py`](agent_module/provenance.py) | All `/v1/*` routes | [`tests/test_security_hardening.py`](tests/test_security_hardening.py), [`tests/test_api.py`](tests/test_api.py) |
 
 See [`docs/ATTACK_SCENARIOS.md`](docs/ATTACK_SCENARIOS.md) for all documented attack scenarios and evasion tests.
@@ -82,9 +82,9 @@ Open `http://127.0.0.1:8002/`, enter your API token in **API Key / Bearer Token*
 
 ## Automated Verification & Accessibility Results
 
-- **Pytest + Coverage (`pytest -v`):** 40 tests passing with `--cov-fail-under=95` satisfied (`95.33%` total statement coverage across `agent_module`, `contracts`, and `guard`), including Hypothesis property-based tests for secret redaction and path normalization.
+- **Pytest + Coverage (`pytest -v`):** 41 tests passing with `--cov-fail-under=95` satisfied (`95.41%` total statement coverage across `agent_module`, `contracts`, and `guard`), including Hypothesis property-based tests for secret redaction and path normalization plus visual artifact & Document X-Ray extraction checks.
 - **Static Security Scan (`bandit -c pyproject.toml -r agent_module contracts guard -q`):** 0 findings.
-- **Lighthouse Accessibility Audit (`http://127.0.0.1:8009/`):**
+- **Lighthouse Accessibility Audit (`http://127.0.0.1:8010/`):**
   - Accessibility: **100**
   - Best Practices: **100**
   - SEO: **100**

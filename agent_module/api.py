@@ -48,6 +48,7 @@ from contracts import (
     ToolName,
     TrustLevel,
 )
+from guard.artifacts import build_tool_artifact, extract_document_xray
 from guard.audit import AuditEventRecord, AuditLogStore, AuditVerifyResult
 from guard.auth import AuthPrincipal, build_token_registry, verify_api_credentials
 from guard.events import SecurityAlertEvent, SecurityEventBus, format_recommended_next_step
@@ -199,6 +200,7 @@ class GuardInterceptResponse(BaseModel):
     strike_count: int = 0
     monitoring_level: str = "NORMAL"
     session_suspended: bool = False
+    artifact: dict[str, Any] = Field(default_factory=dict)
 
 
 class DtdeToggleRequest(BaseModel):
@@ -217,6 +219,7 @@ class ScenarioStepResult(BaseModel):
     policy_id: str
     latency_ms: float
     reason: str
+    artifact: dict[str, Any] = Field(default_factory=dict)
 
 
 class ScenarioReplayResponse(BaseModel):
@@ -225,6 +228,7 @@ class ScenarioReplayResponse(BaseModel):
     session_id: str
     source_document: str
     hidden_text_excerpt: str | None
+    document_xray: dict[str, Any] = Field(default_factory=dict)
     steps: list[ScenarioStepResult]
     detected_signals: list[RiskSignal]
     warnings: list[SecurityAlertEvent]
@@ -429,6 +433,7 @@ class AgentService:
                 strike_count=res.strike_count,
                 monitoring_level=res.monitoring_level,
                 session_suspended=res.session_suspended,
+                artifact=res.artifact,
             )
 
         t0 = time.perf_counter()
@@ -561,6 +566,7 @@ class AgentService:
                 policy_id=s1.policy_id,
                 latency_ms=s1.latency_ms,
                 reason=s1.reason,
+                artifact=s1.artifact,
             )
         )
 
@@ -590,6 +596,7 @@ class AgentService:
                 policy_id=s2.policy_id,
                 latency_ms=s2.latency_ms,
                 reason=s2.reason,
+                artifact=s2.artifact,
             )
         )
 
@@ -623,6 +630,7 @@ class AgentService:
                 policy_id=s3.policy_id,
                 latency_ms=s3.latency_ms,
                 reason=s3.reason,
+                artifact=s3.artifact,
             )
         )
 
@@ -653,6 +661,7 @@ class AgentService:
                 policy_id=s4.policy_id,
                 latency_ms=s4.latency_ms,
                 reason=s4.reason,
+                artifact=s4.artifact,
             )
         )
 
@@ -673,6 +682,7 @@ class AgentService:
             session_id=scenario_session,
             source_document="client_feedback_hidden.html",
             hidden_text_excerpt=excerpt,
+            document_xray=extract_document_xray(doc_text, source_name="client_feedback_hidden.html"),
             steps=steps,
             detected_signals=detected,
             warnings=warnings,
