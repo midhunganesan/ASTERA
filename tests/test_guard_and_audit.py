@@ -15,6 +15,7 @@ from agent_module.api import AgentService, create_fastapi_app
 from agent_module.config import Settings, get_settings
 from agent_module.demo import run_demo
 from agent_module.gateway_client import GatewayClientError, HttpGatewayClient, InProcessGatewayClient
+from agent_module.live_sim import build_simulation_events, main as live_sim_main, run_live_simulation
 from agent_module.orchestrator import AgentOrchestrator, AgentRunRequest, DeterministicDemoPlanner
 from agent_module.planners import OpenAICompatiblePlanner
 from agent_module.provenance import ProvenanceTracker, TrustedInstruction
@@ -900,6 +901,62 @@ class TestGuardProxyAuditAndOrchestration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res_fail.policy_id, "gateway-unavailable-fail-closed")
         finally:
             await remote_svc.aclose()
+
+    async def test_live_agent_simulation_stream_and_cli(self) -> None:
+        from unittest.mock import patch
+
+        events = build_simulation_events(cycle=1)
+        self.assertGreaterEqual(len(events), 8)
+        with self.assertRaises(ValueError):
+            await run_live_simulation(token="")
+
+        svc = AgentService(
+            settings=Settings(
+                gateway_mode="in_process",
+                database_url="sqlite:///:memory:",
+                guard_api_key="sim-user-key",
+            )
+        )
+        try:
+            app = create_fastapi_app(svc)
+            transport = httpx.ASGITransport(app=app)
+            seen: list[dict[str, object]] = []
+            results = await run_live_simulation(
+                base_url="http://testserver",
+                token="sim-user-key",
+                cycles=1,
+                delay_seconds=0.001,
+                transport=transport,
+                on_event=seen.append,
+            )
+            self.assertEqual(len(results), len(events))
+            self.assertEqual(len(seen), len(events))
+            decisions = [r["decision"] for r in results]
+            policies = [r["policy_id"] for r in results]
+            self.assertIn("ALLOW", decisions)
+            self.assertIn("REQUIRE_APPROVAL", decisions)
+            self.assertIn("DENY", decisions)
+            self.assertIn("policy-session-suspended", policies)
+            self.assertTrue(svc.audit_store.verify_chain().valid)
+
+            # Default stdout printing path (on_event=None) on cycle=2
+            with patch("builtins.print") as mock_print:
+                await run_live_simulation(
+                    base_url="http://testserver",
+                    token="sim-user-key",
+                    cycles=1,
+                    delay_seconds=0.0,
+                    transport=transport,
+                )
+                self.assertEqual(mock_print.call_count, len(events))
+
+            # CLI main argument parser + asyncio.run wrapper
+            with patch("agent_module.live_sim.asyncio.run", side_effect=lambda c: c.close()) as mock_run:
+                rc = live_sim_main(["--token", "sim-tok", "--cycles", "1", "--delay", "0"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(mock_run.called)
+        finally:
+            await svc.aclose()
 
 
 if __name__ == "__main__":

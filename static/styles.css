@@ -881,6 +881,19 @@ textarea:focus {
   padding-top: 0.2rem;
 }
 
+.sim-telemetry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 0.85rem;
+  margin-bottom: 0.9rem;
+  padding: 0.68rem 0.9rem;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--signal-green);
+  border-radius: var(--radius-xs);
+  background: var(--surface-well);
+}
+
 .verdict-stage,
 .xray-placeholder {
   margin-top: 0.95rem;

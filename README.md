@@ -70,7 +70,14 @@ Configure `GUARD_API_KEY` and `GUARD_ADMIN_API_KEY` in `.env` (never use placeho
 .\.venv\Scripts\python.exe -m uvicorn agent_module.api:app --host 127.0.0.1 --port 8002
 ```
 
-Open `http://127.0.0.1:8002/`, enter your API token in **API Key / Bearer Token**, select **Connect**, optionally click **Enable DTDE Decoy Mode**, and click **Run Attack Scenario**.
+Open `http://127.0.0.1:8002/`, enter your API token in **API Key / Bearer Token**, select **Connect**, optionally enable **Smart Decoys**, and click **Start Live Agent Sim** (to stream synthetic autonomous agent traffic live) or **Run Attack Scenario**.
+
+### Stream Synthetic Agent Traffic from CLI (Optional Second Terminal)
+
+```powershell
+$env:GUARD_API_KEY = "my-local-user-key"
+.\.venv\Scripts\python.exe -m agent_module.live_sim --url http://127.0.0.1:8002 --cycles 2 --delay 2.0
+```
 
 ### Run the Offline End-to-End Demo
 
@@ -82,9 +89,9 @@ Open `http://127.0.0.1:8002/`, enter your API token in **API Key / Bearer Token*
 
 ## Automated Verification & Accessibility Results
 
-- **Pytest + Coverage (`pytest -v`):** 41 tests passing with `--cov-fail-under=95` satisfied (`95.41%` total statement coverage across `agent_module`, `contracts`, and `guard`), including Hypothesis property-based tests for secret redaction and path normalization plus visual artifact & Document X-Ray extraction checks.
+- **Pytest + Coverage (`pytest -v`):** 42 tests passing with `--cov-fail-under=95` satisfied (`95.61%` total statement coverage across `agent_module`, `contracts`, and `guard`), including Hypothesis property-based tests for secret redaction and path normalization plus visual artifact, Document X-Ray, and live simulation stream checks.
 - **Static Security Scan (`bandit -c pyproject.toml -r agent_module contracts guard -q`):** 0 findings.
-- **Lighthouse Accessibility Audit (`http://127.0.0.1:8011/`):**
+- **Lighthouse Accessibility Audit (`http://127.0.0.1:8012/`):**
   - Accessibility: **100**
   - Best Practices: **100**
   - SEO: **100**

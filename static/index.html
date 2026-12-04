@@ -169,6 +169,9 @@
               </p>
             </div>
             <div class="head-actions">
+              <button id="live-sim-btn" type="button" class="btn btn-soft" aria-pressed="false">
+                Start Live Agent Sim
+              </button>
               <button id="dtde-toggle-btn" type="button" class="btn btn-soft" aria-pressed="false">
                 Smart Decoys: OFF
               </button>
@@ -176,6 +179,11 @@
                 Run Attack Scenario
               </button>
             </div>
+          </div>
+
+          <div id="sim-telemetry" class="sim-telemetry hidden" aria-live="polite">
+            <span id="sim-agent-pill" class="badge badge-allow">SIM STANDBY</span>
+            <span id="sim-stream-copy" class="mono">Waiting to connect synthetic autonomous agent stream...</span>
           </div>
 
           <div id="scenario-xray" class="xray-placeholder">
