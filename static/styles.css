@@ -883,15 +883,56 @@ textarea:focus {
 
 .sim-telemetry {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.65rem 0.85rem;
+  flex-direction: column;
+  gap: 0.65rem;
   margin-bottom: 0.9rem;
-  padding: 0.68rem 0.9rem;
+  padding: 0.78rem 0.95rem;
   border: 1px solid var(--border);
   border-left: 3px solid var(--signal-green);
   border-radius: var(--radius-xs);
   background: var(--surface-well);
+}
+
+.sim-telemetry-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 0.85rem;
+}
+
+.sim-feed-list {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.sim-feed-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.55rem 0.75rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-secondary);
+  font-size: 0.81rem;
+}
+
+.sim-feed-proposal {
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.sim-feed-verdict {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .sim-feed-row {
+    grid-template-columns: 1fr;
+  }
 }
 
 .verdict-stage,

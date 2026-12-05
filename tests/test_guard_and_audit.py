@@ -958,6 +958,92 @@ class TestGuardProxyAuditAndOrchestration(unittest.IsolatedAsyncioTestCase):
         finally:
             await svc.aclose()
 
+    async def test_server_realtime_simulation_endpoints_and_cleanup(self) -> None:
+        import asyncio
+
+        c1 = build_simulation_events(cycle=1)
+        c2 = build_simulation_events(cycle=2)
+        self.assertNotEqual(c1[3]["payload"]["resource"], c2[3]["payload"]["resource"])
+
+        svc = AgentService(
+            settings=Settings(
+                gateway_mode="in_process",
+                database_url="sqlite:///:memory:",
+                guard_api_key="u-sim-key",
+                guard_admin_api_key="a-sim-key",
+            )
+        )
+        try:
+            app = create_fastapi_app(svc)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client:
+                unauth = await client.get("/v1/simulation/status")
+                self.assertEqual(unauth.status_code, 401)
+
+                r_start = await client.post(
+                    "/v1/simulation/start",
+                    headers={"Authorization": "Bearer u-sim-key"},
+                    json={"interval_seconds": 0.05, "max_cycles": 1},
+                )
+                self.assertEqual(r_start.status_code, 200)
+                self.assertTrue(r_start.json()["running"])
+
+                # Starting again while active is idempotent
+                r_dup = await client.post(
+                    "/v1/simulation/start",
+                    headers={"Authorization": "Bearer u-sim-key"},
+                    json={"interval_seconds": 0.05, "max_cycles": 1},
+                )
+                self.assertEqual(r_dup.status_code, 200)
+
+                # Wait briefly for 1 fast cycle (8 * 0.05s = 0.4s) to finish cleanly
+                for _ in range(30):
+                    r_stat = await client.get(
+                        "/v1/simulation/status",
+                        headers={"Authorization": "Bearer u-sim-key"},
+                    )
+                    self.assertEqual(r_stat.status_code, 200)
+                    body = r_stat.json()
+                    if not body["running"] and body["events_emitted"] >= len(c1):
+                        break
+                    await asyncio.sleep(0.05)
+
+                final_stat = await client.get(
+                    "/v1/simulation/status",
+                    headers={"Authorization": "Bearer a-sim-key"},
+                )
+                data = final_stat.json()
+                self.assertFalse(data["running"])
+                self.assertGreaterEqual(data["events_emitted"], len(c1))
+                self.assertGreaterEqual(len(data["recent_feed"]), 8)
+
+                # Start continuous loop and stop explicitly via /v1/simulation/stop
+                await client.post(
+                    "/v1/simulation/start",
+                    headers={"Authorization": "Bearer a-sim-key"},
+                    json={"interval_seconds": 0.2, "max_cycles": 0},
+                )
+                await asyncio.sleep(0.1)
+                r_stop = await client.post(
+                    "/v1/simulation/stop",
+                    headers={"Authorization": "Bearer a-sim-key"},
+                )
+                self.assertEqual(r_stop.status_code, 200)
+                self.assertFalse(r_stop.json()["running"])
+
+                # Also verify svc.aclose() stops an active loop cleanly without leaking tasks
+                await client.post(
+                    "/v1/simulation/start",
+                    headers={"Authorization": "Bearer a-sim-key"},
+                    json={"interval_seconds": 0.5, "max_cycles": 0},
+                )
+                await asyncio.sleep(0.05)
+        finally:
+            await svc.aclose()
+            self.assertFalse(svc._sim_running)
+
 
 if __name__ == "__main__":
     unittest.main()

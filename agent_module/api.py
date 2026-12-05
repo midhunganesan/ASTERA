@@ -25,6 +25,7 @@ from agent_module.gateway_client import (
     HttpGatewayClient,
     InProcessGatewayClient,
 )
+from agent_module.live_sim import build_simulation_events
 from agent_module.models import TaskStatus
 from agent_module.orchestrator import (
     AgentOrchestrator,
@@ -238,6 +239,13 @@ class ScenarioReplayResponse(BaseModel):
     summary: str
 
 
+class SimulationStartRequest(BaseModel):
+    """Configuration for starting server-side autonomous agent simulation traffic."""
+
+    interval_seconds: float = Field(default=3.2, ge=0.05, le=30.0)
+    max_cycles: int = Field(default=0, ge=0, le=500)
+
+
 class AgentService:
     """Framework-independent security gateway and agent orchestration service."""
 
@@ -315,6 +323,13 @@ class AgentService:
             tokens_json=self.settings.guard_tokens_json,
         )
         self.rate_limiter = _SlidingWindowRateLimiter(self.settings.rate_limit_per_minute)
+        self._sim_task: asyncio.Task[None] | None = None
+        self._sim_running: bool = False
+        self._sim_cycle: int = 1
+        self._sim_step_index: int = 0
+        self._sim_events_emitted: int = 0
+        self._sim_principal: str | None = None
+        self._sim_feed: deque[dict[str, Any]] = deque(maxlen=20)
 
     def authenticate(
         self,
@@ -778,8 +793,116 @@ class AgentService:
         )
         return res.model_dump(mode="json")
 
+    async def _simulation_loop(
+        self,
+        *,
+        auth: AuthPrincipal,
+        interval_seconds: float,
+        max_cycles: int,
+    ) -> None:
+        """Continuously emit synthetic assistant tool proposals into the real gateway."""
+        completed_cycles = 0
+        try:
+            while self._sim_running:
+                events = build_simulation_events(cycle=self._sim_cycle)
+                if self._sim_step_index >= len(events):
+                    self._sim_step_index = 0
+                    self._sim_cycle += 1
+                    completed_cycles += 1
+                    if max_cycles > 0 and completed_cycles >= max_cycles:
+                        break
+                    events = build_simulation_events(cycle=self._sim_cycle)
+
+                step = events[self._sim_step_index]
+                cycle_now = self._sim_cycle
+                self._sim_step_index += 1
+
+                req = GuardInterceptRequest.model_validate(step["payload"])
+                verdict = await self.intercept(req, auth=auth)
+                self._sim_events_emitted += 1
+                self._sim_feed.appendleft(
+                    {
+                        "seq": self._sim_events_emitted,
+                        "ts_utc": utc_now_iso(),
+                        "cycle": cycle_now,
+                        "principal": auth.principal,
+                        "agent_id": req.agent_id,
+                        "session_id": req.session_id,
+                        "tool": req.tool.value,
+                        "resource": req.resource,
+                        "narration": step["narration"],
+                        "decision": verdict.decision.value,
+                        "policy_id": verdict.policy_id,
+                        "latency_ms": verdict.latency_ms,
+                        "strike_count": verdict.strike_count,
+                        "monitoring_level": verdict.monitoring_level,
+                        "session_suspended": verdict.session_suspended,
+                        "artifact": verdict.artifact,
+                    }
+                )
+                await asyncio.sleep(interval_seconds)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._sim_running = False
+
+    def start_simulation(
+        self,
+        *,
+        auth: AuthPrincipal,
+        interval_seconds: float = 3.2,
+        max_cycles: int = 0,
+    ) -> dict[str, Any]:
+        """Start the real-time server-side autonomous agent simulation loop."""
+        if not (self._sim_task and not self._sim_task.done()):
+            self._sim_running = True
+            self._sim_principal = auth.principal
+            self._sim_task = asyncio.create_task(
+                self._simulation_loop(
+                    auth=auth,
+                    interval_seconds=interval_seconds,
+                    max_cycles=max_cycles,
+                )
+            )
+        return self.simulation_status(auth=auth)
+
+    async def stop_simulation(self, *, auth: AuthPrincipal) -> dict[str, Any]:
+        """Stop the running real-time agent simulation task cleanly."""
+        self._sim_running = False
+        if self._sim_task and not self._sim_task.done():
+            self._sim_task.cancel()
+            try:
+                await self._sim_task
+            except asyncio.CancelledError:
+                pass
+        self._sim_task = None
+        return self.simulation_status(auth=auth)
+
+    def simulation_status(self, *, auth: AuthPrincipal) -> dict[str, Any]:
+        """Return redacted live simulation state scoped to the authenticated principal."""
+        feed = [
+            entry
+            for entry in self._sim_feed
+            if auth.role == "admin" or entry.get("principal") == auth.principal
+        ]
+        return {
+            "running": self._sim_running,
+            "cycle": self._sim_cycle,
+            "events_emitted": self._sim_events_emitted,
+            "last_event": feed[0] if feed else None,
+            "recent_feed": feed,
+        }
+
     async def aclose(self) -> None:
-        """Release DB connections and pooled HTTP clients."""
+        """Release DB connections, background simulation task, and pooled HTTP clients."""
+        self._sim_running = False
+        if self._sim_task and not self._sim_task.done():
+            self._sim_task.cancel()
+            try:
+                await self._sim_task
+            except asyncio.CancelledError:
+                pass
+        self._sim_task = None
         self.store.close()
         self.audit_store.close()
         if isinstance(self.gateway, HttpGatewayClient):
@@ -1108,6 +1231,30 @@ def create_fastapi_app(service: AgentService | None = None) -> Any:
         auth: AuthPrincipal = Depends(require_auth),
     ) -> ScenarioReplayResponse:
         return await svc.run_scenario(auth=auth)
+
+    @app.post("/v1/simulation/start")
+    async def start_realtime_simulation(
+        payload: SimulationStartRequest | None = None,
+        auth: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        cfg = payload or SimulationStartRequest()
+        return svc.start_simulation(
+            auth=auth,
+            interval_seconds=cfg.interval_seconds,
+            max_cycles=cfg.max_cycles,
+        )
+
+    @app.post("/v1/simulation/stop")
+    async def stop_realtime_simulation(
+        auth: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return await svc.stop_simulation(auth=auth)
+
+    @app.get("/v1/simulation/status")
+    async def get_realtime_simulation_status(
+        auth: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return svc.simulation_status(auth=auth)
 
     @app.get("/v1/atee/sessions")
     async def list_atee_sessions(auth: AuthPrincipal = Depends(require_auth)) -> dict[str, Any]:
